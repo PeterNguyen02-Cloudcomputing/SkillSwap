@@ -1,0 +1,26 @@
+# Environment & Secrets
+.env
+*.local
+
+# C/C++ Build artifacts
+build/
+cmake-build-*/
+*.o
+*.out
+*.exe
+*.so
+*.a
+
+# Frontend / Node
+node_modules/
+dist/
+
+# Docker local volumes & Logs
+mysql_data/
+*.log
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
