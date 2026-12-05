@@ -29,3 +29,7 @@
 - [ ] **All:** Test các kịch bản biên (spam click đúp Request, nợ đánh giá bị khóa, lớp 0 Token cho người thường bị chặn).
 - [ ] **PM:** Kiểm tra chạy sạch từ đầu trên máy trắng chỉ bằng `docker compose up --build`.
 - [ ] **All:** Hoàn thiện báo cáo cuối kỳ + kịch bản demo.
+
+### Cập nhật bổ sung bắt buộc (Anti-Collusion & Logic Fixes)
+- [ ] **Dev A:** Thống nhất `Token DEFAULT 3` và thêm `CHECK (Duration_Days >= 7 AND Duration_Days < 365)` trong `init.sql`.
+- [ ] **Dev B:** Bổ sung kiểm tra Mutual Lock (cấm 2 khế ước song song giữa cùng cặp `{A, B}`), Pairwise Cooldown 30 ngày và công thức `Calculate_Reputation` mới theo `docs/BUSINESS_LOGIC.md`.

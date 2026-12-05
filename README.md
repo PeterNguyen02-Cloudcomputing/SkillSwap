@@ -24,3 +24,6 @@ Hệ thống trao đổi kỹ năng ngang hàng (P2P) dành cho sinh viên với
    - `fix/<tên>-<lỗi>` (VD: `fix/binh-token-deduct`)
 3. Khi làm xong, tạo **Pull Request** từ nhánh của mình vào nhánh `dev` và tag PM duyệt.
 4. Nhánh `main` chỉ dùng để merge từ `dev` khi bản build chạy Docker ổn định.
+
+## Tài liệu nghiệp vụ & Chống gian lận
+Xem chi tiết quy tắc chuẩn hóa (Timebox 7–364 ngày, Anti-Collusion học chéo, công thức Weighted Rating) tại [`docs/BUSINESS_LOGIC.md`](docs/BUSINESS_LOGIC.md).
