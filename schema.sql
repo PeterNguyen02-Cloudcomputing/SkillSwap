@@ -1,5 +1,5 @@
 -- ============================================================
--- SkillSwap - 11 bảng đúng theo file PDF (ERD / Relational)
+-- SkillSwap 
 -- Chạy: mysql -u root -p < schema.sql
 -- ============================================================
 DROP DATABASE IF EXISTS skillswap;
