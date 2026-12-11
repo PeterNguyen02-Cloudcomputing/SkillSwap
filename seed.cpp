@@ -1,162 +1,272 @@
-// seed.cpp - Tự động sinh 50 User + 100 Khế ước giả ném vào MySQL
-// Biên dịch: g++ -std=c++17 seed.cpp -o seed $(mysql_config --cflags --libs)
+// seed.cpp - Sinh dữ liệu giả: 50 User, 100 Khế ước (Contract) và các bảng liên quan.
+// Dữ liệu tuân theo luật của dự án để test cho đúng:
+//   - Mentor đang dạy tối đa 3 hợp đồng Active cùng lúc
+//   - Mỗi cặp {A,B} chỉ có tối đa 1 hợp đồng Active (Mutual Lock)
+//   - Offer đang có hợp đồng Active thì trạng thái 'Full'
+//   - Learner phải còn Token mới được học lớp giá 1 Token
+// LƯU Ý: chương trình XÓA SẠCH dữ liệu cũ (kể cả dữ liệu mẫu trong file .sql) rồi mới sinh mới.
 #include "db.h"
-#include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <set>
+#include <utility>
 using namespace std;
+
+const int NUM_USERS = 50;
+const int NUM_MENTORS = 20;      // user 1..20 là Mentor (có Mentor_Profile và đăng Offer)
+const int NUM_CONTRACTS = 100;
+const int NUM_PENDING = 20;      // số yêu cầu đang chờ duyệt
+
+// ---------- Dữ liệu dùng chung trong lúc sinh ----------
+struct OfferInfo { int id, mentorId, cost, duration; };
+
+vector<OfferInfo> offers;
+vector<int> tokens(NUM_USERS + 1, 3);       // số Token hiện tại của từng user (id từ 1)
+vector<int> activeCount(NUM_USERS + 1, 0);  // số hợp đồng Active mà mentor đang dạy
+set<pair<int, int>> usedRequests;           // cặp (offer, learner) đã có yêu cầu (bảng Requests có UNIQUE)
+set<pair<int, int>> activePairs;            // cặp {A,B} đang có hợp đồng Active
+set<int> busyOffers;                        // offer đang có hợp đồng Active
 
 int rnd(int a, int b) { return a + rand() % (b - a + 1); }   // số ngẫu nhiên từ a đến b
 
-const int SO_USER = 50, SO_MENTOR = 20, SO_OFFER = 30, SO_CONTRACT = 100;
+// 347 -> "3.47" (để ghi vào cột DECIMAL)
+string dec2(int hundredths) {
+    string cents = to_string(hundredths % 100);
+    if (cents.size() < 2) cents = "0" + cents;
+    return to_string(hundredths / 100) + "." + cents;
+}
 
-// Công thức uy tín (giống Calculate_Reputation của thành viên A)
-double weighted(int rating, double raterRep) {
-    return (rating - 3.0) * min(log2(raterRep + 2), 5.0);
+// ---------- 1. Xóa dữ liệu cũ ----------
+// TRUNCATE làm id chạy lại từ 1, nên user_id = 1..50, offer_id = 1..40
+void clearAll(Db& db) {
+    db.run("SET FOREIGN_KEY_CHECKS = 0");
+    const char* tables[] = {"Notifications", "Reputation_Log", "Token_Transactions", "Reviews",
+                            "Contracts", "Requests", "Offers", "Categories", "Mentor_Profile", "Users"};
+    for (const char* t : tables) db.run(string("TRUNCATE TABLE ") + t);
+    db.run("SET FOREIGN_KEY_CHECKS = 1");
+}
+
+// ---------- 2. Users + Token ban đầu ----------
+void seedUsers(Db& db) {
+    const char* ho[] = {"Nguyen", "Tran", "Le", "Pham", "Hoang", "Vu", "Dang", "Bui"};
+    const char* dem[] = {"Van", "Thi", "Minh", "Hoang", "Thu", "Quoc", "Ngoc", "Duc"};
+    const char* ten[] = {"An", "Binh", "Cuong", "Dung", "Ha", "Khanh", "Linh", "Nam", "Phuong", "Quan", "Son", "Trang"};
+
+    for (int i = 1; i <= NUM_USERS; i++) {
+        string name = string(ho[rnd(0, 7)]) + " " + dem[rnd(0, 7)] + " " + ten[rnd(0, 11)];
+        string email = "sv" + to_string(i) + "@hust.edu.vn";
+        // Reputation random 0.00 - 5.00 (cột reputation_score chỉ cho phép 0..5)
+        string rep = dec2(rnd(0, 500));
+
+        db.run("INSERT INTO Users (full_name, email, password_hash, token_balance, reputation_score) VALUES ('" +
+               name + "', '" + email + "', 'hash_gia_123456', 3, " + rep + ")");
+        // Ghi sổ: mỗi user được cấp 3 Token ban đầu
+        db.run("INSERT INTO Token_Transactions (user_id, contract_id, amount, transaction_type) VALUES (" +
+               to_string(i) + ", NULL, 3, 'Initial_Grant')");
+    }
+}
+
+// ---------- 3. Categories ----------
+void seedCategories(Db& db) {
+    db.run("INSERT INTO Categories (category_name, description) VALUES "
+           "('Lap trinh', 'C++, Python, SQL, Web'), "
+           "('Ngoai ngu', 'IELTS, TOEIC, giao tiep'), "
+           "('Thiet ke', 'Figma, Photoshop, UI/UX'), "
+           "('Ky nang mem', 'Thuyet trinh, quan ly thoi gian')");
+}
+
+// ---------- 4. Mentor_Profile + Offers ----------
+// Mỗi mentor đăng 2 Offer. Mentor 1..5 có 1 lớp miễn phí (0 Token).
+void seedMentorsAndOffers(Db& db) {
+    int durations[] = {7, 14, 30, 45, 60};   // đều >= 7 ngày và < 365 ngày
+    for (int m = 1; m <= NUM_MENTORS; m++) {
+        db.run("INSERT INTO Mentor_Profile (mentor_id, bio) VALUES (" + to_string(m) +
+               ", 'Mentor so " + to_string(m) + "')");
+
+        for (int k = 0; k < 2; k++) {
+            OfferInfo o;
+            o.mentorId = m;
+            o.cost = (k == 1 && m <= 5) ? 0 : 1;
+            o.duration = durations[rnd(0, 4)];
+            string title = "Lop hoc " + to_string(m) + "-" + to_string(k + 1);
+
+            db.run("INSERT INTO Offers (mentor_id, category_id, title, token_cost, duration_days) VALUES (" +
+                   to_string(m) + ", " + to_string(rnd(1, 4)) + ", '" + title + "', " +
+                   to_string(o.cost) + ", " + to_string(o.duration) + ")");
+            o.id = (int)db.lastId();
+            offers.push_back(o);
+        }
+    }
+}
+
+// ---------- 5. Khế ước ----------
+
+// Có 5 loại hợp đồng (chia theo số thứ tự để dễ test từng worker)
+string kindOf(int i) {
+    if (i < 65) return "completed";   // 65 hợp đồng đã hoàn thành, 2 bên đã chấm
+    if (i < 80) return "running";     // 15 hợp đồng đang chạy
+    if (i < 85) return "expired";     // 5 hợp đồng vừa hết hạn (còn trong 48h) -> Worker 1 xử lý
+    if (i < 90) return "overdue";     // 5 hợp đồng quá hạn hơn 48h, 1 bên chưa chấm -> Worker 2 xử lý
+    return "cancelled";               // 10 hợp đồng bị hủy
+}
+
+// Chọn ngẫu nhiên 1 Offer + 1 Learner thỏa luật. Không tìm được thì trả về false.
+bool pickDeal(bool isActive, OfferInfo& offer, int& learner) {
+    for (int attempt = 0; attempt < 2000; attempt++) {
+        offer = offers[rnd(0, (int)offers.size() - 1)];
+        learner = rnd(1, NUM_USERS);
+        int mentor = offer.mentorId;
+
+        if (learner == mentor) continue;                              // không tự học của mình
+        if (usedRequests.count({offer.id, learner})) continue;        // đã xin lớp này rồi
+        if (offer.cost == 1 && tokens[learner] == 0) continue;        // hết Token thì không học lớp 1 Token
+
+        if (isActive) {
+            if (activeCount[mentor] >= 3) continue;                   // mentor dạy tối đa 3 lớp cùng lúc
+            if (busyOffers.count(offer.id)) continue;                 // lớp này đang bận
+            if (activePairs.count({min(mentor, learner), max(mentor, learner)})) continue;   // Mutual Lock
+        }
+        return true;
+    }
+    return false;
+}
+
+void addTokenTx(Db& db, int userId, long long cid, int amount, const string& type) {
+    db.run("INSERT INTO Token_Transactions (user_id, contract_id, amount, transaction_type) VALUES (" +
+           to_string(userId) + ", " + to_string(cid) + ", " + to_string(amount) + ", '" + type + "')");
+}
+
+void addReview(Db& db, long long cid, int reviewer, int reviewee, int rating, bool revealed) {
+    db.run("INSERT INTO Reviews (contract_id, reviewer_id, reviewee_id, rating, comment, is_revealed) VALUES (" +
+           to_string(cid) + ", " + to_string(reviewer) + ", " + to_string(reviewee) + ", " +
+           to_string(rating) + ", 'Danh gia tu dong sinh', " + (revealed ? "TRUE" : "FALSE") + ")");
+}
+
+void createContract(Db& db, const string& kind) {
+    bool isActive = (kind == "running" || kind == "expired" || kind == "overdue");
+
+    OfferInfo offer;
+    int learner;
+    if (!pickDeal(isActive, offer, learner)) {
+        cout << "Khong tim duoc cap phu hop cho hop dong loai " << kind << endl;
+        return;
+    }
+    int mentor = offer.mentorId;
+
+    // (a) Tạo Request đã được chấp nhận
+    db.run("INSERT INTO Requests (offer_id, learner_id, message, status) VALUES (" +
+           to_string(offer.id) + ", " + to_string(learner) + ", 'Xin hoc lop nay', 'Accepted')");
+    long long reqId = db.lastId();
+    usedRequests.insert({offer.id, learner});
+
+    // (b) Tính mốc thời gian: "startAgo" = bắt đầu cách đây bao nhiêu ngày
+    int startAgo = 0, endAgo = -1;      // endAgo = -1 nghĩa là chưa kết thúc (completed_at = NULL)
+    string status = "Active";
+    if (kind == "completed") {
+        startAgo = offer.duration + rnd(3, 60);
+        endAgo = startAgo - offer.duration;
+        status = "Completed";
+    } else if (kind == "running") {
+        startAgo = rnd(0, offer.duration - 1);   // còn trong thời hạn
+    } else if (kind == "expired") {
+        startAgo = offer.duration + 1;           // hết hạn cách đây 1 ngày (trong cửa sổ 48h)
+    } else if (kind == "overdue") {
+        startAgo = offer.duration + 3;           // hết hạn cách đây 3 ngày (đã quá 48h)
+    } else {
+        startAgo = rnd(1, 30);
+        status = "Cancelled";
+    }
+    string completedAt = (endAgo >= 0) ? "NOW() - INTERVAL " + to_string(endAgo) + " DAY" : "NULL";
+
+    // (c) Tạo Contract
+    db.run("INSERT INTO Contracts (request_id, offer_id, mentor_id, learner_id, status, started_at, completed_at) VALUES (" +
+           to_string(reqId) + ", " + to_string(offer.id) + ", " + to_string(mentor) + ", " + to_string(learner) +
+           ", '" + status + "', NOW() - INTERVAL " + to_string(startAgo) + " DAY, " + completedAt + ")");
+    long long cid = db.lastId();
+
+    // (d) Chuyển Token (chỉ lớp giá 1 Token)
+    if (offer.cost == 1) {
+        addTokenTx(db, learner, cid, -1, "Contract_Spend");
+        tokens[learner]--;
+        if (kind == "cancelled") {                    // hủy thì hoàn Token cho learner
+            addTokenTx(db, learner, cid, 1, "Refund");
+            tokens[learner]++;
+        } else {                                      // không hủy thì mentor nhận 1 Token
+            addTokenTx(db, mentor, cid, 1, "Contract_Earn");
+            tokens[mentor]++;
+        }
+    }
+
+    // (e) Đánh giá
+    if (kind == "completed") {                        // cả 2 đã chấm -> lộ điểm
+        addReview(db, cid, learner, mentor, rnd(2, 5), true);
+        addReview(db, cid, mentor, learner, rnd(2, 5), true);
+    }
+    if (kind == "expired" && rnd(0, 1) == 1) {        // có thể 1 bên đã chấm sớm
+        addReview(db, cid, mentor, learner, rnd(3, 5), false);
+    }
+    if (kind == "overdue") {                          // mentor chấm đúng hạn, learner chưa chấm
+        addReview(db, cid, mentor, learner, rnd(3, 5), false);
+    }
+
+    // (f) Cập nhật các luật giữ chỗ cho hợp đồng Active
+    if (isActive) {
+        activeCount[mentor]++;
+        busyOffers.insert(offer.id);
+        activePairs.insert({min(mentor, learner), max(mentor, learner)});
+        db.run("UPDATE Offers SET status = 'Full' WHERE offer_id = " + to_string(offer.id));
+    }
+}
+
+// ---------- 6. Yêu cầu đang chờ duyệt (Pending) ----------
+void seedPendingRequests(Db& db) {
+    int made = 0;
+    for (int attempt = 0; attempt < 5000 && made < NUM_PENDING; attempt++) {
+        OfferInfo offer = offers[rnd(0, (int)offers.size() - 1)];
+        int learner = rnd(1, NUM_USERS);
+        if (learner == offer.mentorId) continue;
+        if (usedRequests.count({offer.id, learner})) continue;
+
+        db.run("INSERT INTO Requests (offer_id, learner_id, message, status) VALUES (" +
+               to_string(offer.id) + ", " + to_string(learner) + ", 'Xin hoc lop nay', 'Pending')");
+        usedRequests.insert({offer.id, learner});
+        made++;
+    }
+}
+
+// ---------- 7. Ghi số Token cuối cùng vào bảng Users ----------
+void saveTokenBalances(Db& db) {
+    for (int i = 1; i <= NUM_USERS; i++) {
+        db.run("UPDATE Users SET token_balance = " + to_string(tokens[i]) +
+               " WHERE user_id = " + to_string(i));
+    }
+}
+
+// ---------- 8. Dữ liệu demo cho Worker 3 (quỹ sinh tồn) ----------
+// Cho 3 user cuối hết sạch Token và lần giao dịch cuối cách đây 31 ngày.
+void seedSurvivalDemo(Db& db) {
+    string ids = "(" + to_string(NUM_USERS - 2) + ", " + to_string(NUM_USERS - 1) + ", " + to_string(NUM_USERS) + ")";
+    db.run("UPDATE Users SET token_balance = 0 WHERE user_id IN " + ids);
+    db.run("UPDATE Token_Transactions SET created_at = NOW() - INTERVAL 31 DAY WHERE user_id IN " + ids);
 }
 
 int main() {
-    srand(time(0));
-    MYSQL* c = connectDB();
+    srand((unsigned)time(nullptr));
+    Db db;
 
-    // ---------- 0. Xóa dữ liệu cũ (reset id về 1) ----------
-    run(c, "SET FOREIGN_KEY_CHECKS = 0");
-    for (string t : {"Notifications", "Reputation_Log", "Token_Transactions", "Reviews", "Contracts",
-                     "Bookmarks", "Requests", "Offers", "Categories", "Mentor_Profile", "Users"})
-        run(c, "TRUNCATE TABLE " + t);
-    run(c, "SET FOREIGN_KEY_CHECKS = 1");
+    cout << "Xoa du lieu cu..." << endl;
+    clearAll(db);
 
-    // ---------- 1. Categories ----------
-    string cats[] = {"IT", "Ngoai ngu", "Dai cuong", "Kinh te", "Ky nang mem"};
-    for (string name : cats) run(c, "INSERT INTO Categories(Category_Name) VALUES('" + name + "')");
+    db.begin();   // gom tất cả INSERT vào 1 transaction cho nhanh
+    seedUsers(db);
+    seedCategories(db);
+    seedMentorsAndOffers(db);
+    for (int i = 0; i < NUM_CONTRACTS; i++) createContract(db, kindOf(i));
+    seedPendingRequests(db);
+    saveTokenBalances(db);
+    seedSurvivalDemo(db);
+    db.commit();
 
-    // ---------- 2. 50 Users (User_ID chạy từ 1 đến 50) ----------
-    string ho[]  = {"Nguyen", "Tran", "Le", "Pham", "Hoang"};
-    string ten[] = {"An", "Binh", "Chi", "Dung", "Hanh", "Khoa", "Linh", "Minh", "Nam", "Quan"};
-    double rep[SO_USER + 1];
-    bool elite[SO_USER + 1];
-    for (int i = 1; i <= SO_USER; i++) {
-        rep[i] = rnd(0, 50);
-        elite[i] = rep[i] >= 40;                       // tạm gán Elite, worker sẽ tính lại sau
-        string sid = "SV" + string(i < 10 ? "000" : "00") + S(i);
-        run(c, "INSERT INTO Users(Student_ID, Full_Name, Password_Hash, Contact_Info, Avatar_URL, "
-               "Token, Reputation, Is_Elite, Last_Login) VALUES('" + sid + "', '" +
-               ho[rnd(0, 4)] + " Van " + ten[rnd(0, 9)] + "', 'hash_demo_" + S(i) + "', "
-               "'zalo.me/09" + S(10000000 + rnd(0, 9999999)) + "', '/img/avatar_" + S(i) + ".png', 3, " +
-               S(rep[i]) + ", " + S(elite[i]) + ", NOW() - INTERVAL " + S(rnd(0, 20)) + " DAY)");
-        run(c, "INSERT INTO Token_Transactions(User_ID, Amount, Type) VALUES(" + S(i) + ", 3, 'Initial')");
-    }
-    // 5 user hết Token (41..45) để test "Quỹ sinh tồn"
-    run(c, "UPDATE Users SET Token = 0, Last_Login = NOW() - INTERVAL 2 DAY WHERE User_ID BETWEEN 41 AND 45");
-
-    // ---------- 3. Mentor_Profile: 20 user đầu là Mentor ----------
-    for (int m = 1; m <= SO_MENTOR; m++)
-        run(c, "INSERT INTO Mentor_Profile(Mentor_ID, Status_Updated_At) VALUES(" + S(m) + ", NOW())");
-
-    // ---------- 4. 30 Offers ----------
-    string mon[] = {"C++ co ban", "SQL nhap mon", "Tieng Anh giao tiep", "Giai tich 1", "Excel van phong",
-                    "Thuyet trinh", "Python", "Kinh te vi mo", "IELTS Writing", "Cau truc du lieu"};
-    int offerMentor[SO_OFFER + 1], offerPrice[SO_OFFER + 1];
-    for (int o = 1; o <= SO_OFFER; o++) {
-        offerMentor[o] = rnd(1, SO_MENTOR);
-        // Lớp 0 Token chỉ dành cho Elite
-        offerPrice[o] = (elite[offerMentor[o]] && rnd(1, 2) == 1) ? 0 : 1;
-        run(c, "INSERT INTO Offers(Mentor_ID, Category_ID, Subject_Name, Description, Price, Duration_Days) VALUES(" +
-               S(offerMentor[o]) + ", " + S(rnd(1, 5)) + ", '" + mon[rnd(0, 9)] + "', 'Lop hoc demo so " +
-               S(o) + "', " + S(offerPrice[o]) + ", " + S(rnd(7, 60)) + ")");
-    }
-
-    // ---------- 5. 100 Contracts (kèm Request + Review) ----------
-    set<pair<int, int>> daXin;       // (offer, learner) không được trùng
-    set<pair<int, int>> capDangHoc;  // cặp (A,B) chỉ có 1 hợp đồng chưa xong (Mutual Lock)
-    int mentorActive[SO_USER + 1] = {0};
-    bool offerBusy[SO_OFFER + 1] = {false};
-
-    for (int i = 1; i <= SO_CONTRACT; i++) {
-        // chọn offer + learner hợp lệ
-        int o, l, m;
-        do {
-            o = rnd(1, SO_OFFER);
-            m = offerMentor[o];
-            l = rnd(1, SO_USER);
-        } while (l == m || daXin.count({o, l}));
-        daXin.insert({o, l});
-
-        // chọn trạng thái: 60% Completed, 20% Active, 20% Awaiting_Review
-        int r = rnd(1, 10);
-        string st = r <= 6 ? "Completed" : (r <= 8 ? "Active" : "Awaiting_Review");
-        pair<int, int> cap = {min(m, l), max(m, l)};
-        if (st != "Completed" && (mentorActive[m] >= 3 || offerBusy[o] || capDangHoc.count(cap)))
-            st = "Completed";                          // vi phạm luật -> cho thành đã hoàn tất
-        if (st != "Completed") {
-            mentorActive[m]++; offerBusy[o] = true; capDangHoc.insert(cap);
-        }
-
-        // thời gian: s = số ngày trước đây hợp đồng bắt đầu, d = thời lượng
-        int d = rnd(7, 30), s;
-        if (st == "Completed") s = d + rnd(5, 60);          // đã kết thúc từ lâu
-        else if (st == "Active") s = rnd(1, d - 1);         // còn đang chạy
-        else s = d + rnd(1, 6);                             // vừa hết hạn 1-6 ngày trước
-        string start = "NOW() - INTERVAL " + S(s) + " DAY";
-        string end   = "NOW() - INTERVAL " + S(s - d) + " DAY";
-        string deadline = (st == "Active") ? "NULL" : "(" + end + ") + INTERVAL 48 HOUR";
-        if (st == "Completed") deadline = "(" + end + ") + INTERVAL 48 HOUR";
-
-        // Request (đã Agree) -> Contract
-        run(c, "INSERT INTO Requests(Offer_ID, Learner_ID, Status, Created_At, Responded_At) VALUES(" +
-               S(o) + ", " + S(l) + ", 'Agree', " + start + " - INTERVAL 1 DAY, " + start + ")");
-        long long reqId = mysql_insert_id(c);
-
-        string rs = st == "Completed" ? "Done" : "None";
-        bool motReview = (st == "Awaiting_Review" && rnd(1, 2) == 1);   // 1 bên đã chấm, bên kia chưa
-        if (motReview) rs = "Awaiting_Partner";
-        run(c, "INSERT INTO Contracts(Offer_ID, Request_ID, Mentor_ID, Learner_ID, Token_Cost, Start_Date, "
-               "Duration_Days, End_Date, Status, Review_Deadline, Review_Status) VALUES(" +
-               S(o) + ", " + S(reqId) + ", " + S(m) + ", " + S(l) + ", " + S(offerPrice[o]) + ", " +
-               start + ", " + S(d) + ", " + end + ", '" + st + "', " + deadline + ", '" + rs + "')");
-        long long cid = mysql_insert_id(c);
-
-        // Sổ cái Token: learner trả phí, mentor nhận khi hoàn tất
-        if (offerPrice[o] > 0) {
-            run(c, "INSERT INTO Token_Transactions(User_ID, Contract_ID, Amount, Type) VALUES(" +
-                   S(l) + ", " + S(cid) + ", -1, 'Learn')");
-            if (st == "Completed")
-                run(c, "INSERT INTO Token_Transactions(User_ID, Contract_ID, Amount, Type) VALUES(" +
-                       S(m) + ", " + S(cid) + ", 1, 'Teach')");
-        }
-
-        // Review: Completed -> 2 review đã hiện; Awaiting (1 bên) -> 1 review đang ẩn
-        int nReview = (st == "Completed") ? 2 : (motReview ? 1 : 0);
-        for (int k = 0; k < nReview; k++) {
-            int rater = (k == 0) ? l : m, ratee = (k == 0) ? m : l;    // k=0: learner chấm mentor
-            int star = rnd(3, 5);
-            if (rnd(1, 10) == 1) star = rnd(1, 2);                      // thỉnh thoảng có điểm thấp
-            double w = weighted(star, rep[rater]);
-            string hien = (st == "Completed") ? "1" : "0";              // Double-Blind
-            run(c, "INSERT INTO Reviews(Contract_ID, Rater_ID, Ratee_ID, Rating, Rater_Rep_Snapshot, "
-                   "Weighted_Score, Is_Revealed) VALUES(" + S(cid) + ", " + S(rater) + ", " + S(ratee) + ", " +
-                   S(star) + ", " + D(rep[rater]) + ", " + D(w) + ", " + hien + ")");
-            if (st == "Completed")
-                run(c, "INSERT INTO Reputation_Log(User_ID, Contract_ID, Points, Reason) VALUES(" +
-                       S(ratee) + ", " + S(cid) + ", " + D(w) + ", 'Danh gia hop dong')");
-        }
-    }
-
-    // ---------- 6. Cập nhật các cột tổng hợp ----------
-    run(c, "UPDATE Offers SET Status = 'Busy' WHERE Offer_ID IN "
-           "(SELECT Offer_ID FROM Contracts WHERE Status IN ('Active','Awaiting_Review'))");
-    run(c, "UPDATE Mentor_Profile mp SET "
-           "Active_Contracts = (SELECT COUNT(*) FROM Contracts c WHERE c.Mentor_ID = mp.Mentor_ID "
-           "                    AND c.Status IN ('Active','Awaiting_Review')), "
-           "Offer_Count = (SELECT COUNT(*) FROM Offers o WHERE o.Mentor_ID = mp.Mentor_ID)");
-
-    // ---------- 7. In thống kê ----------
-    for (string t : {"Users", "Mentor_Profile", "Offers", "Requests", "Contracts", "Reviews", "Token_Transactions"})
-        cout << t << ": " << query(c, "SELECT COUNT(*) FROM " + t)[0][0] << " dong\n";
-    cout << "Contracts theo trang thai:\n";
-    for (auto& row : query(c, "SELECT Status, COUNT(*) FROM Contracts GROUP BY Status"))
-        cout << "  " << row[0] << ": " << row[1] << "\n";
-
-    mysql_close(c);
+    cout << "Xong! Da sinh " << NUM_USERS << " user, " << offers.size() << " offer, hop dong va yeu cau." << endl;
     return 0;
 }
