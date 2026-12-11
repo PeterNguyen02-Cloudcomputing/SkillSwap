@@ -1,214 +1,210 @@
-// workers.cpp - 3 tiến trình chạy ngầm (thread) của SkillSwap
-// Biên dịch: g++ -std=c++17 workers.cpp -o workers $(mysql_config --cflags --libs) -pthread
-// Chạy:      ./workers          (chu kỳ thật)
-//            ./workers demo     (quét mỗi 5 giây để test với dữ liệu từ seed.cpp)
+// workers.h - 3 tiến trình chạy ngầm của SkillSwap (phần việc của thành viên C)
+//
+//   Worker 1: hợp đồng hết hạn      -> gửi thông báo "có 48 giờ để đánh giá"
+//   Worker 2: quá 48 giờ chưa chấm  -> phạt người trễ, tự ghi 5 sao cho người đúng hạn
+//   Worker 3: kinh tế               -> tặng Token sinh tồn + chốt top 25% Elite hàng tháng
+//
+// Cách dùng trong main của app (Crow/Drogon):   startWorkers();
+#pragma once
 #include "db.h"
-#include <algorithm>
-#include <atomic>
 #include <chrono>
-#include <cmath>
 #include <ctime>
-#include <mutex>
 #include <thread>
 using namespace std;
 
-int GIAY_1 = 60, GIAY_2 = 60, GIAY_3 = 3600;
-atomic<bool> dangChay{true};
-mutex mtx;
+// ===== Các hằng số cấu hình =====
+const int WORKER_SLEEP_SECONDS = 60;   // mỗi worker nghỉ bao lâu giữa 2 lần quét
+const int REVIEW_HOURS = 48;           // thời hạn chấm điểm sau khi hợp đồng hết hạn
+const int SURVIVAL_DAYS = 30;          // 0 Token sau 30 ngày thì được tặng 1 Token
+const string PENALTY = "1.00";         // số điểm Reputation bị trừ khi chấm trễ
 
-void ghiLog(const string& s) {
-    lock_guard<mutex> lock(mtx);
-    cout << s << endl;
+// Thời điểm hợp đồng hết hạn = ngày bắt đầu + số ngày cam kết của Offer.
+// (câu SQL nào dùng cũng phải JOIN: Contracts c JOIN Offers o)
+const string END_TIME = "DATE_ADD(c.started_at, INTERVAL o.duration_days DAY)";
+
+inline void sleepSeconds(int s) {
+    this_thread::sleep_for(chrono::seconds(s));
 }
 
-void nghi(int giay) { this_thread::sleep_for(chrono::seconds(giay)); }
+// ---------------------------------------------------------------
+// Các hàm nhỏ dùng chung
+// ---------------------------------------------------------------
 
-// Tự mở lại kết nối nếu MySQL ngắt kết nối do worker ngủ lâu (nhất là Worker 3)
-MYSQL* damBaoKetNoi(MYSQL* c) {
-    if (c && mysql_ping(c) == 0) return c;
-    if (c) mysql_close(c);
-    return connectDB();
+// Gửi 1 thông báo cho user (nội dung không được chứa dấu nháy ')
+inline void sendNotification(Db& db, const string& userId, const string& text) {
+    db.run("INSERT INTO Notifications (user_id, content) VALUES (" + userId + ", '" + text + "')");
 }
 
-int thangHienTai() {
-    time_t t = time(nullptr);
-    tm tmNow{};
-#ifdef _WIN32
-    localtime_s(&tmNow, &t);
-#else
-    localtime_r(&t, &tmNow);
-#endif
-    return tmNow.tm_mon;
+// User này đã nộp đánh giá cho hợp đồng chưa?
+inline bool hasReviewed(Db& db, const string& cid, const string& userId) {
+    string n = db.scalar("SELECT COUNT(*) FROM Reviews WHERE contract_id = " + cid +
+                         " AND reviewer_id = " + userId);
+    return n == "1";
 }
 
-// ============================================================
-// WORKER 1: Hợp đồng hết hạn -> Awaiting_Review + báo đánh giá 48h
-// ============================================================
-void worker1() {
-    MYSQL* c = connectDB();
-    while (dangChay) {
-        c = damBaoKetNoi(c);
-        Rows ds = query(c,
-            "SELECT Contract_ID, Mentor_ID, Learner_ID FROM Contracts "
-            "WHERE Status = 'Active' AND End_Date <= NOW()");
+// ---------------------------------------------------------------
+// WORKER 1: hợp đồng hết hạn -> nhắc đánh giá
+// ---------------------------------------------------------------
+// Bảng Contracts chưa có trạng thái 'Awaiting_Review', nên hợp đồng nào
+// "còn Active nhưng đã quá hạn" chính là hợp đồng đang chờ đánh giá.
+// Giao diện cũng dựa vào điều kiện này để bung Popup ép chấm điểm.
+inline void checkExpiredContracts(Db& db) {
+    auto rows = db.select(
+        "SELECT c.contract_id, c.mentor_id, c.learner_id "
+        "FROM Contracts c JOIN Offers o ON c.offer_id = o.offer_id "
+        "WHERE c.status = 'Active' AND " + END_TIME + " <= NOW()");
 
-        if (!ds.empty()) {
-            bool ok = run(c, "START TRANSACTION");
-            string msg = "'Khe uoc da ket thuc. Ban co 48 gio de danh gia.'";
-            for (const auto& r : ds) {
-                string hd = r[0], mentor = r[1], learner = r[2];
-                ok = ok && run(c, "UPDATE Contracts SET Status = 'Awaiting_Review', "
-                                  "Review_Deadline = NOW() + INTERVAL 48 HOUR "
-                                  "WHERE Contract_ID = " + hd + " AND Status = 'Active'");
-                ok = ok && run(c, "INSERT INTO Notifications(User_ID, Contract_ID, Type, Message) VALUES "
-                                  "(" + mentor + ", " + hd + ", 'Review_Reminder', " + msg + "), "
-                                  "(" + learner + ", " + hd + ", 'Review_Reminder', " + msg + ")");
-            }
-            run(c, ok ? "COMMIT" : "ROLLBACK");
-            if (ok) ghiLog("[Worker1] " + S(ds.size()) + " hop dong het han -> Awaiting_Review");
+    for (auto& r : rows) {
+        string cid = r[0], mentor = r[1], learner = r[2];
+        string tag = "[HD #" + cid + "][HET HAN]";   // dấu hiệu để không nhắc 2 lần
+
+        string seen = db.scalar("SELECT COUNT(*) FROM Notifications WHERE user_id = " + mentor +
+                                " AND content LIKE '" + tag + "%'");
+        if (seen != "0") continue;   // đã nhắc rồi
+
+        string msg = tag + " Khe uoc da ket thuc. Ban co " + to_string(REVIEW_HOURS) +
+                     " gio de danh gia doi tac.";
+        sendNotification(db, mentor, msg);
+        sendNotification(db, learner, msg);
+        cout << "[Worker 1] Hop dong #" << cid << " het han -> da nhac danh gia" << endl;
+    }
+}
+
+// ---------------------------------------------------------------
+// WORKER 2: quá 48 giờ mà chưa chấm điểm -> phạt
+// ---------------------------------------------------------------
+
+// Phạt người chấm trễ: trừ Reputation (không để âm), tăng nợ đánh giá, ghi log, báo tin
+inline void punish(Db& db, const string& cid, const string& userId) {
+    db.run("UPDATE Users SET reputation_score = GREATEST(reputation_score - " + PENALTY + ", 0), "
+           "review_debt_count = review_debt_count + 1 WHERE user_id = " + userId);
+    db.run("INSERT INTO Reputation_Log (user_id, contract_id, score_change, reason) VALUES (" +
+           userId + ", " + cid + ", -" + PENALTY + ", 'Cham tre danh gia qua 48h')");
+    sendNotification(db, userId,
+        "[HD #" + cid + "][PHAT] CANH BAO: Ban bi tru 1 Reputation do qua han danh gia. "
+        "Tinh nang tim lop tam khoa.");
+}
+
+// Bảo vệ người tử tế: tự ghi 5 sao từ người chấm trễ cho người đã nộp đúng hạn
+inline void autoFiveStar(Db& db, const string& cid, const string& lateUser, const string& onTimeUser) {
+    db.run("INSERT INTO Reviews (contract_id, reviewer_id, reviewee_id, rating, comment, is_revealed) VALUES (" +
+           cid + ", " + lateUser + ", " + onTimeUser + ", 5, 'Tu dong 5 sao do doi tac khong danh gia', TRUE)");
+}
+
+inline void punishLateReviewers(Db& db) {
+    // Hợp đồng còn Active và đã quá hạn + 48 giờ
+    auto rows = db.select(
+        "SELECT c.contract_id, c.mentor_id, c.learner_id "
+        "FROM Contracts c JOIN Offers o ON c.offer_id = o.offer_id "
+        "WHERE c.status = 'Active' AND "
+        "DATE_ADD(" + END_TIME + ", INTERVAL " + to_string(REVIEW_HOURS) + " HOUR) <= NOW()");
+
+    for (auto& r : rows) {
+        string cid = r[0], mentor = r[1], learner = r[2];
+        bool mentorDone = hasReviewed(db, cid, mentor);
+        bool learnerDone = hasReviewed(db, cid, learner);
+
+        db.begin();
+        if (!mentorDone) punish(db, cid, mentor);
+        if (!learnerDone) punish(db, cid, learner);
+
+        if (mentorDone && !learnerDone) autoFiveStar(db, cid, learner, mentor);
+        if (learnerDone && !mentorDone) autoFiveStar(db, cid, mentor, learner);
+
+        // Chốt sổ: mở khóa điểm (đánh giá mù kép) và đóng hợp đồng
+        db.run("UPDATE Reviews SET is_revealed = TRUE WHERE contract_id = " + cid);
+        db.run("UPDATE Contracts SET status = 'Completed', completed_at = NOW() WHERE contract_id = " + cid);
+        db.commit();
+        cout << "[Worker 2] Hop dong #" << cid << " qua han -> da phat va chot so" << endl;
+    }
+}
+
+// ---------------------------------------------------------------
+// WORKER 3a: quỹ sinh tồn
+// ---------------------------------------------------------------
+// Bảng Users chưa có cột last_login, nên dùng quy tắc tương đương:
+// user có 0 Token và lần biến động Token gần nhất đã cách đây >= 30 ngày.
+// (Mỗi lần tặng cũng ghi vào Token_Transactions nên tháng sau mới tặng tiếp.)
+inline void giveSurvivalToken(Db& db) {
+    auto rows = db.select(
+        "SELECT u.user_id FROM Users u WHERE u.token_balance = 0 AND "
+        "COALESCE((SELECT MAX(t.created_at) FROM Token_Transactions t WHERE t.user_id = u.user_id), "
+        "u.created_at) <= NOW() - INTERVAL " + to_string(SURVIVAL_DAYS) + " DAY");
+
+    for (auto& r : rows) {
+        string userId = r[0];
+        db.begin();
+        db.run("UPDATE Users SET token_balance = token_balance + 1 WHERE user_id = " + userId);
+        db.run("INSERT INTO Token_Transactions (user_id, contract_id, amount, transaction_type) "
+               "VALUES (" + userId + ", NULL, 1, 'Subsidy')");
+        sendNotification(db, userId, "He thong tang ban 1 Token Skill sinh ton.");
+        db.commit();
+        cout << "[Worker 3] Tang 1 Token cho user #" << userId << endl;
+    }
+}
+
+// ---------------------------------------------------------------
+// WORKER 3b: chốt Elite = top 25% Reputation
+// ---------------------------------------------------------------
+// Cờ Elite nằm ở Mentor_Profile.is_elite_mentor nên chỉ user có hồ sơ Mentor mới được gắn.
+inline void updateEliteRank(Db& db) {
+    int total = atoi(db.scalar("SELECT COUNT(*) FROM Users").c_str());
+    if (total == 0) return;
+
+    int topCount = (total + 3) / 4;   // 25% số user, làm tròn lên
+    // Điểm của người đứng thứ topCount = ngưỡng để vào top 25%
+    string threshold = db.scalar("SELECT reputation_score FROM Users "
+                                 "ORDER BY reputation_score DESC LIMIT 1 OFFSET " + to_string(topCount - 1));
+    if (threshold == "") return;
+
+    db.begin();
+    db.run("UPDATE Mentor_Profile SET is_elite_mentor = FALSE");   // reset hết, ai tụt hạng sẽ mất cờ
+    db.run("UPDATE Mentor_Profile SET is_elite_mentor = TRUE WHERE mentor_id IN "
+           "(SELECT user_id FROM Users WHERE reputation_score >= " + threshold +
+           " AND reputation_score > 0)");                            // điểm 0 thì không được tính
+    db.commit();
+    cout << "[Worker 3] Da chot Elite, nguong Reputation = " << threshold << endl;
+}
+
+// ---------------------------------------------------------------
+// Vòng lặp của từng thread: mỗi thread có KẾT NỐI DB riêng
+// ---------------------------------------------------------------
+inline void worker1() {
+    Db db;
+    while (true) {
+        checkExpiredContracts(db);
+        sleepSeconds(WORKER_SLEEP_SECONDS);
+    }
+}
+
+inline void worker2() {
+    Db db;
+    while (true) {
+        punishLateReviewers(db);
+        sleepSeconds(WORKER_SLEEP_SECONDS);
+    }
+}
+
+inline void worker3() {
+    Db db;
+    int lastMonth = -1;   // tháng đã chốt Elite gần nhất
+    while (true) {
+        giveSurvivalToken(db);
+
+        time_t now = time(nullptr);
+        int thisMonth = localtime(&now)->tm_mon;
+        if (thisMonth != lastMonth) {   // sang tháng mới (hoặc mới khởi động) thì chốt Elite
+            updateEliteRank(db);
+            lastMonth = thisMonth;
         }
-        nghi(GIAY_1);
-    }
-    mysql_close(c);
-}
-
-// ============================================================
-// WORKER 2: "Cảnh sát 48h" - Phạt quá hạn & đóng hợp đồng
-// ============================================================
-bool daDanhGia(MYSQL* c, const string& hd, const string& user) {
-    return !query(c, "SELECT 1 FROM Reviews WHERE Contract_ID = " + hd +
-                     " AND Rater_ID = " + user + " LIMIT 1").empty();
-}
-
-// Phạt người không chấm (-1 Reputation, khóa tìm lớp); nếu người kia đã chấm -> tự chấm bù 5 sao
-bool phatVaChamBu(MYSQL* c, const string& hd, const string& keBung, const string& nguoiTuTe, bool tuCham5Sao) {
-    bool ok = true;
-    if (tuCham5Sao) {
-        Rows kqRep = query(c, "SELECT Reputation FROM Users WHERE User_ID = " + keBung);
-        double rep = kqRep.empty() ? 0.0 : stod(kqRep[0][0]);
-        double diem = 2.0 * min(log2(max(rep, 0.0) + 2.0), 5.0); // (5 - 3) * min(log2(Rep + 2), 5)
-
-        ok = ok && run(c, "INSERT INTO Reviews(Contract_ID, Rater_ID, Ratee_ID, Rating, Rater_Rep_Snapshot, "
-                          "Weighted_Score, Is_Revealed, Is_Auto) VALUES(" + hd + ", " + keBung + ", " + nguoiTuTe +
-                          ", 5, " + D(rep) + ", " + D(diem) + ", TRUE, TRUE)");
-        ok = ok && run(c, "UPDATE Users SET Reputation = Reputation + " + D(diem) + " WHERE User_ID = " + nguoiTuTe);
-        ok = ok && run(c, "INSERT INTO Reputation_Log(User_ID, Contract_ID, Points, Reason) VALUES(" +
-                          nguoiTuTe + ", " + hd + ", " + D(diem) + ", 'Auto 5 sao (doi tac qua han)')");
-    }
-
-    ok = ok && run(c, "UPDATE Users SET Reputation = GREATEST(Reputation - 1, 0), Review_Debt = TRUE "
-                      "WHERE User_ID = " + keBung);
-    ok = ok && run(c, "INSERT INTO Reputation_Log(User_ID, Contract_ID, Points, Reason) VALUES(" +
-                      keBung + ", " + hd + ", -1, 'Qua han danh gia 48h')");
-    ok = ok && run(c, "INSERT INTO Notifications(User_ID, Contract_ID, Type, Message) VALUES(" + keBung + ", " + hd +
-                      ", 'Penalty', 'CANH BAO: Ban bi tru 1 Reputation do qua han danh gia. Tinh nang tim lop tam khoa.')");
-    return ok;
-}
-
-void worker2() {
-    MYSQL* c = connectDB();
-    while (dangChay) {
-        c = damBaoKetNoi(c);
-        Rows ds = query(c, "SELECT Contract_ID, Mentor_ID, Learner_ID, Offer_ID, Token_Cost FROM Contracts "
-                           "WHERE Status = 'Awaiting_Review' AND Review_Deadline < NOW()");
-
-        for (const auto& r : ds) {
-            string hd = r[0], mentor = r[1], learner = r[2], offer = r[3];
-            int tokenCost = stoi(r[4]);
-            bool mentorCham = daDanhGia(c, hd, mentor);
-            bool learnerCham = daDanhGia(c, hd, learner);
-
-            bool ok = run(c, "START TRANSACTION");
-            if (ok && !mentorCham)  ok = phatVaChamBu(c, hd, mentor, learner, learnerCham);
-            if (ok && !learnerCham) ok = phatVaChamBu(c, hd, learner, mentor, mentorCham);
-
-            // Trả 1 Token công dạy cho Mentor nếu đây là lớp 1 Token (khớp logic với seed.cpp)
-            if (ok && tokenCost > 0) {
-                ok = run(c, "UPDATE Users SET Token = Token + 1 WHERE User_ID = " + mentor);
-                ok = ok && run(c, "INSERT INTO Token_Transactions(User_ID, Contract_ID, Amount, Type) "
-                                  "VALUES(" + mentor + ", " + hd + ", 1, 'Teach')");
-            }
-
-            ok = ok && run(c, "UPDATE Reviews SET Is_Revealed = TRUE WHERE Contract_ID = " + hd);
-            ok = ok && run(c, "UPDATE Contracts SET Status = 'Completed', Review_Status = 'Done' WHERE Contract_ID = " + hd);
-            ok = ok && run(c, "UPDATE Offers SET Status = 'Available' WHERE Offer_ID = " + offer);
-            ok = ok && run(c, "UPDATE Mentor_Profile SET Active_Contracts = ("
-                              "SELECT COUNT(*) FROM Contracts WHERE Mentor_ID = " + mentor +
-                              " AND Status IN ('Active','Awaiting_Review')) WHERE Mentor_ID = " + mentor);
-
-            run(c, ok ? "COMMIT" : "ROLLBACK");
-            ghiLog(ok ? "[Worker2] Hop dong #" + hd + " qua han 48h -> da xu ly va dong hop dong"
-                      : "[Worker2] Loi SQL o hop dong #" + hd + " -> da ROLLBACK");
-        }
-        nghi(GIAY_2);
-    }
-    mysql_close(c);
-}
-
-// ============================================================
-// WORKER 3: Kinh tế (Quỹ sinh tồn + Chốt Elite Top 25%)
-// ============================================================
-void quySinhTon(MYSQL* c) {
-    Rows ds = query(c,
-        "SELECT u.User_ID FROM Users u "
-        "WHERE u.Token = 0 AND u.Last_Login >= NOW() - INTERVAL 30 DAY "
-        "AND NOT EXISTS ("
-        "  SELECT 1 FROM Token_Transactions t "
-        "  WHERE t.User_ID = u.User_ID AND t.Type = 'Subsidy' AND t.Created_At >= NOW() - INTERVAL 30 DAY)");
-    if (ds.empty()) return;
-
-    bool ok = run(c, "START TRANSACTION");
-    for (const auto& r : ds) {
-        string id = r[0];
-        ok = ok && run(c, "UPDATE Users SET Token = Token + 1 WHERE User_ID = " + id + " AND Token = 0");
-        ok = ok && run(c, "INSERT INTO Token_Transactions(User_ID, Amount, Type) VALUES(" + id + ", 1, 'Subsidy')");
-        ok = ok && run(c, "INSERT INTO Notifications(User_ID, Type, Message) VALUES(" + id +
-                          ", 'Subsidy', 'Ban duoc tang 1 Token Skill (quy sinh ton).')");
-    }
-    run(c, ok ? "COMMIT" : "ROLLBACK");
-    if (ok) ghiLog("[Worker3] Tang Token sinh ton cho " + S(ds.size()) + " user");
-}
-
-void chotElite(MYSQL* c) {
-    Rows kqTong = query(c, "SELECT COUNT(*) FROM Users");
-    if (kqTong.empty()) return;
-    int tong = stoi(kqTong[0][0]);
-    if (tong == 0) return;
-
-    int k = max(1, (int)ceil(tong * 0.25));
-    Rows kqNguong = query(c, "SELECT Reputation FROM Users ORDER BY Reputation DESC LIMIT 1 OFFSET " + S(k - 1));
-    if (kqNguong.empty()) return;
-
-    string nguong = kqNguong[0][0];
-    if (run(c, "UPDATE Users SET Is_Elite = (Reputation >= " + nguong + " AND Reputation > 0)")) {
-        Rows kqElite = query(c, "SELECT COUNT(*) FROM Users WHERE Is_Elite = TRUE");
-        ghiLog("[Worker3] Chot Elite: nguong Reputation = " + nguong + ", so Elite = " + (kqElite.empty() ? "0" : kqElite[0][0]));
+        sleepSeconds(WORKER_SLEEP_SECONDS);
     }
 }
 
-void worker3() {
-    MYSQL* c = connectDB();
-    int thangDaChot = -1;
-    while (dangChay) {
-        c = damBaoKetNoi(c);
-        quySinhTon(c);
-
-        int thangNay = thangHienTai();
-        if (thangNay != thangDaChot) {
-            chotElite(c);
-            thangDaChot = thangNay;
-        }
-        nghi(GIAY_3);
-    }
-    mysql_close(c);
-}
-
-// ============================================================
-int main(int argc, char* argv[]) {
-    if (argc > 1 && string(argv[1]) == "demo") GIAY_1 = GIAY_2 = GIAY_3 = 5;
-    ghiLog("Bat dau 3 worker (Ctrl+C de dung)...");
-
-    thread t1(worker1), t2(worker2), t3(worker3);
-    t1.join(); t2.join(); t3.join();
-    return 0;
+// Gọi 1 lần trong main(): bật 3 thread chạy nền
+inline void startWorkers() {
+    thread(worker1).detach();
+    thread(worker2).detach();
+    thread(worker3).detach();
+    cout << "Da bat 3 worker chay ngam." << endl;
 }
