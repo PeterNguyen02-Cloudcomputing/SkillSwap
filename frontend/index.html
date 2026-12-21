@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkillSwap — Trao đổi kỹ năng P2P cho sinh viên</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="navbar">
+    <div class="container navbar-inner">
+      <a href="#feed" class="brand" id="brandLink" aria-label="SkillSwap Trang chủ">
+        <span class="brand-mark" aria-hidden="true">SS</span>
+        <span class="brand-text">
+          <strong>SkillSwap</strong>
+          <small>P2P Skill Exchange</small>
+        </span>
+      </a>
+
+      <nav class="nav-tabs" aria-label="Điều hướng chính">
+        <button type="button" class="nav-tab is-active" data-view="feed">
+          Khám phá
+        </button>
+        <button type="button" class="nav-tab" data-view="dashboard">
+          Dashboard
+          <span class="badge badge-danger is-hidden" id="navPendingBadge">0</span>
+        </button>
+        <button type="button" class="nav-tab" data-view="create">
+          Đăng lớp dạy
+        </button>
+        <button type="button" class="nav-tab" data-view="notifications">
+          Thông báo
+          <span class="badge badge-primary is-hidden" id="navNotifBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="btn btn-icon"
+          id="themeToggleBtn"
+          title="Đổi giao diện Sáng / Tối"
+          aria-label="Đổi giao diện Sáng / Tối"
+        >
+          <span id="themeIcon" aria-hidden="true">🌙</span>
+        </button>
+
+        <div class="guest-actions" id="guestActions">
+          <button type="button" class="btn btn-ghost" id="openLoginBtn">Đăng nhập</button>
+          <button type="button" class="btn btn-primary" id="openRegisterBtn">Đăng ký</button>
+        </div>
+
+        <div class="user-panel is-hidden" id="userPanel">
+          <div class="metric-pill token-pill" title="Số dư Token Skill">
+            <span aria-hidden="true">🪙</span>
+            <strong id="navTokenCount">0</strong>
+            <span class="pill-label">Token</span>
+          </div>
+          <div class="metric-pill rep-pill" title="Điểm uy tín (Reputation)">
+            <span aria-hidden="true">⭐</span>
+            <strong id="navRepScore">0.0</strong>
+            <span class="elite-chip is-hidden" id="navEliteBadge">ELITE</span>
+          </div>
+          <div class="user-chip" id="navUserChip">
+            <span class="avatar-sm" id="navAvatar">SV</span>
+            <span class="user-chip-name" id="navUserName">Sinh viên</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="logoutBtn">Đăng xuất</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Cảnh báo Nợ Đánh Giá / Hợp đồng chờ đánh giá -->
+    <section class="alert-stack" id="alertStack" aria-live="polite"></section>
+
+    <!-- VIEW 1: SKILL FEED -->
+    <section class="view is-active" id="view-feed" aria-labelledby="feedHeading">
+      <div class="hero-card">
+        <div class="hero-copy">
+          <span class="eyebrow">Nền kinh tế Token Skill • Đánh giá mù kép 48h</span>
+          <h1 id="feedHeading">Học kỹ năng mới từ bạn học, dạy lại thế mạnh của bạn</h1>
+          <p>
+            Mỗi sinh viên khởi đầu với <strong>3 Token</strong>. Tìm lớp phù hợp, gửi
+            <strong>Need Matching</strong>, và tích lũy <strong>Reputation</strong> để đạt hạng
+            <strong>Elite (Top 25%)</strong> mở lớp 0 Token.
+          </p>
+        </div>
+        <div class="hero-rules">
+          <div class="rule-item">
+            <strong>7 – 364 ngày</strong>
+            <span>Timebox khế ước</span>
+          </div>
+          <div class="rule-item">
+            <strong>Tối đa 3 lớp</strong>
+            <span>Mentor dạy song song</span>
+          </div>
+          <div class="rule-item">
+            <strong>Mutual Lock</strong>
+            <span>Chống học chéo &amp; spam</span>
+          </div>
+          <div class="rule-item">
+            <strong>Hạn 48 giờ</strong>
+            <span>Đánh giá mù kép</span>
+          </div>
+        </div>
+      </div>
+
+      <form class="filter-bar" id="feedFilterForm" role="search">
+        <div class="filter-field filter-search">
+          <label for="searchInput" class="sr-only">Tìm theo tên môn học</label>
+          <input
+            type="search"
+            id="searchInput"
+            placeholder="Tìm môn học (VD: C++, SQL, IELTS, Figma...)"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="filter-field">
+          <label for="categoryFilter" class="sr-only">Lọc theo danh mục</label>
+          <select id="categoryFilter">
+            <option value="">Tất cả danh mục</option>
+          </select>
+        </div>
+
+        <label class="toggle-chip">
+          <input type="checkbox" id="freeOnlyToggle" />
+          <span>Chỉ lớp 0 Token</span>
+        </label>
+
+        <label class="toggle-chip" id="bookmarkedFilterWrap">
+          <input type="checkbox" id="bookmarkedOnlyToggle" />
+          <span>Chỉ đã lưu</span>
+        </label>
+
+        <div class="filter-actions">
+          <button type="submit" class="btn btn-primary">Tìm kiếm</button>
+          <button type="button" class="btn btn-ghost" id="resetFiltersBtn">Đặt lại</button>
+        </div>
+      </form>
+
+      <div class="section-header">
+        <div>
+          <h2>Danh sách lớp đang mở</h2>
+          <p class="muted" id="feedMetaText">Đang tải danh sách lớp...</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="refreshFeedBtn">↻ Làm mới</button>
+      </div>
+
+      <div class="offer-grid" id="offerGrid"></div>
+
+      <div class="pagination" id="feedPagination">
+        <button type="button" class="btn btn-ghost" id="prevPageBtn" disabled>← Trang trước</button>
+        <span class="pagination-label" id="pageIndicator">Trang 1</span>
+        <button type="button" class="btn btn-ghost" id="nextPageBtn" disabled>Trang sau →</button>
+      </div>
+    </section>
+
+    <!-- VIEW 2: DASHBOARD -->
+    <section class="view" id="view-dashboard" aria-labelledby="dashboardHeading">
+      <div class="section-header">
+        <div>
+          <h1 id="dashboardHeading">Dashboard cá nhân</h1>
+          <p class="muted">Quản lý yêu cầu Need Matching, khế ước học tập và thông tin liên lạc đối tác</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="refreshDashboardBtn">↻ Làm mới</button>
+      </div>
+
+      <div id="dashboardGate" class="empty-state is-hidden">
+        <div class="empty-icon" aria-hidden="true">🔒</div>
+        <h3>Đăng nhập để xem Dashboard</h3>
+        <p>Theo dõi số dư Token, yêu cầu học chờ duyệt và các khế ước đang hoạt động của bạn.</p>
+        <button type="button" class="btn btn-primary" data-open-auth="login">Đăng nhập ngay</button>
+      </div>
+
+      <div id="dashboardContent" class="is-hidden">
+        <div class="stats-grid" id="dashboardStats"></div>
+
+        <div class="dashboard-block">
+          <div class="block-header">
+            <h2>Yêu cầu chờ bạn duyệt (Vai trò Mentor)</h2>
+            <span class="muted" id="pendingReqCountText">0 yêu cầu</span>
+          </div>
+          <div class="request-list" id="pendingRequestsList"></div>
+        </div>
+
+        <div class="dashboard-block">
+          <div class="block-header block-header-wrap">
+            <div>
+              <h2>Khế ước học tập của bạn</h2>
+              <p class="muted">Thông tin liên lạc đối tác được hiển thị ngay khi khế ước được khớp</p>
+            </div>
+            <div class="pill-tabs" id="contractStatusFilters" role="tablist" aria-label="Lọc trạng thái khế ước">
+              <button type="button" class="pill-tab is-active" data-status="ALL">Tất cả</button>
+              <button type="button" class="pill-tab" data-status="Active">Đang học</button>
+              <button type="button" class="pill-tab" data-status="Awaiting_Review">Chờ đánh giá</button>
+              <button type="button" class="pill-tab" data-status="Completed">Hoàn thành</button>
+            </div>
+          </div>
+          <div class="contract-list" id="contractsList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: CREATE OFFER -->
+    <section class="view" id="view-create" aria-labelledby="createHeading">
+      <div class="section-header">
+        <div>
+          <h1 id="createHeading">Đăng lớp dạy kỹ năng mới</h1>
+          <p class="muted">Chia sẻ kỹ năng của bạn để nhận Token Skill và tích lũy điểm Uy tín</p>
+        </div>
+      </div>
+
+      <div id="createGate" class="empty-state is-hidden">
+        <div class="empty-icon" aria-hidden="true">🎓</div>
+        <h3>Đăng nhập để mở lớp dạy</h3>
+        <p>Tài khoản của bạn sẽ tự động kích hoạt hồ sơ Mentor ngay khi đăng lớp đầu tiên.</p>
+        <button type="button" class="btn btn-primary" data-open-auth="login">Đăng nhập ngay</button>
+      </div>
+
+      <div id="createContent" class="create-layout is-hidden">
+        <form class="card form-card" id="createOfferForm" novalidate>
+          <div class="form-group">
+            <label for="offerCategory">Danh mục kỹ năng <span class="req">*</span></label>
+            <select id="offerCategory" required>
+              <option value="">-- Chọn danh mục --</option>
+            </select>
+          </div>
+
+          <div class="form-group">
+            <div class="label-row">
+              <label for="offerSubject">Tên môn / kỹ năng dạy <span class="req">*</span></label>
+              <span class="char-count" id="subjectCount">0 / 100</span>
+            </div>
+            <input
+              type="text"
+              id="offerSubject"
+              maxlength="100"
+              required
+              placeholder="VD: Lập trình C++ cơ bản & Con trỏ cho người mới"
+            />
+          </div>
+
+          <div class="form-group">
+            <div class="label-row">
+              <label for="offerDescription">Mô tả ngắn nội dung buổi học</label>
+              <span class="char-count" id="descCount">0 / 200</span>
+            </div>
+            <textarea
+              id="offerDescription"
+              rows="3"
+              maxlength="200"
+              placeholder="Nêu mục tiêu đầu ra, hình thức học (online/offline), khung giờ rảnh..."
+            ></textarea>
+          </div>
+
+          <div class="form-group">
+            <label>Mức phí Token Skill <span class="req">*</span></label>
+            <div class="radio-cards">
+              <label class="radio-card">
+                <input type="radio" name="offerPrice" value="1" checked />
+                <div class="radio-card-body">
+                  <strong>1 Token</strong>
+                  <span>Mức chuẩn — mọi sinh viên đều có thể đăng</span>
+                </div>
+              </label>
+              <label class="radio-card" id="freeOfferOptionCard">
+                <input type="radio" name="offerPrice" value="0" id="freeOfferRadio" />
+                <div class="radio-card-body">
+                  <strong>0 Token (Miễn phí)</strong>
+                  <span id="freeOfferHint">Chỉ dành cho Mentor Elite (Top 25%) • Nhân x3 điểm uy tín</span>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="offerDuration">Thời lượng khế ước (ngày) <span class="req">*</span></label>
+            <div class="duration-row">
+              <input
+                type="number"
+                id="offerDuration"
+                min="7"
+                max="364"
+                value="14"
+                required
+              />
+              <div class="preset-chips">
+                <button type="button" class="chip-btn" data-duration="7">7 ngày</button>
+                <button type="button" class="chip-btn" data-duration="14">14 ngày</button>
+                <button type="button" class="chip-btn" data-duration="30">30 ngày</button>
+                <button type="button" class="chip-btn" data-duration="60">60 ngày</button>
+              </div>
+            </div>
+            <small class="field-hint">Bắt buộc trong khoảng 7 đến 364 ngày theo quy tắc Timebox.</small>
+          </div>
+
+          <div class="form-error is-hidden" id="createOfferError" role="alert"></div>
+
+          <div class="form-footer">
+            <button type="submit" class="btn btn-primary btn-lg" id="submitOfferBtn">
+              Đăng lớp dạy
+            </button>
+          </div>
+        </form>
+
+        <aside class="card info-card">
+          <h3>Hạn mức Mentor của bạn</h3>
+          <ul class="info-list" id="mentorQuotaList">
+            <li><span>Trạng thái hạng:</span> <strong id="quotaElite">—</strong></li>
+            <li><span>Số bài đăng hiện tại:</span> <strong id="quotaOffers">0 / 5</strong></li>
+            <li><span>Khế ước đang dạy:</span> <strong id="quotaContracts">0 / 3</strong></li>
+            <li><span>Trạng thái nhận học viên:</span> <strong id="quotaIntake">—</strong></li>
+          </ul>
+          <hr class="divider" />
+          <h4>Quy tắc cần nhớ</h4>
+          <ul class="bullet-list">
+            <li>Lớp <strong>0 Token</strong> chỉ mở được khi bạn đạt hạng <strong>Elite (Top 25%)</strong>.</li>
+            <li>Khi chấp nhận 1 học viên, lớp tự chuyển sang <code>Busy</code> và trừ 1 Token của học viên (với lớp 1 Token).</li>
+            <li><strong>Mutual Lock:</strong> Không thể dạy/học song song 2 khế ước với cùng một người.</li>
+          </ul>
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 4: NOTIFICATIONS -->
+    <section class="view" id="view-notifications" aria-labelledby="notifHeading">
+      <div class="section-header">
+        <div>
+          <h1 id="notifHeading">Thông báo</h1>
+          <p class="muted">Cập nhật yêu cầu mới, kết quả khớp khế ước và nhắc hạn đánh giá</p>
+        </div>
+        <div class="header-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="markAllReadBtn">✓ Đánh dấu đã đọc tất cả</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="refreshNotifBtn">↻ Làm mới</button>
+        </div>
+      </div>
+
+      <div id="notifGate" class="empty-state is-hidden">
+        <div class="empty-icon" aria-hidden="true">🔔</div>
+        <h3>Đăng nhập để xem thông báo</h3>
+        <p>Nhận cập nhật ngay khi có học viên bấm Need Matching hoặc Mentor duyệt yêu cầu của bạn.</p>
+        <button type="button" class="btn btn-primary" data-open-auth="login">Đăng nhập ngay</button>
+      </div>
+
+      <div id="notifList" class="notif-list is-hidden"></div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span><strong>SkillSwap</strong> — Hệ thống trao đổi kỹ năng P2P cho sinh viên</span>
+      <span class="muted">Backend C++ Crow • MySQL 8.0 • Nginx</span>
+    </div>
+  </footer>
+
+  <!-- MODAL 1: ĐĂNG NHẬP / ĐĂNG KÝ -->
+  <dialog class="modal" id="authModal" aria-labelledby="authModalTitle">
+    <div class="modal-header">
+      <h2 id="authModalTitle">Chào mừng đến với SkillSwap</h2>
+      <button type="button" class="btn btn-icon" data-close-modal="authModal" aria-label="Đóng">✕</button>
+    </div>
+
+    <div class="modal-tabs" role="tablist">
+      <button type="button" class="modal-tab is-active" data-auth-tab="login" role="tab" aria-selected="true">
+        Đăng nhập
+      </button>
+      <button type="button" class="modal-tab" data-auth-tab="register" role="tab" aria-selected="false">
+        Đăng ký (+3 Token)
+      </button>
+    </div>
+
+    <form id="loginForm" class="modal-body" novalidate>
+      <div class="form-group">
+        <label for="loginStudentId">Mã số sinh viên (MSSV)</label>
+        <input type="text" id="loginStudentId" maxlength="10" required autocomplete="username" placeholder="VD: 202514600" />
+      </div>
+      <div class="form-group">
+        <label for="loginPassword">Mật khẩu</label>
+        <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="Nhập mật khẩu" />
+      </div>
+      <div class="form-error is-hidden" id="loginError" role="alert"></div>
+      <button type="submit" class="btn btn-primary btn-block" id="loginSubmitBtn">Đăng nhập</button>
+
+      <div class="demo-box">
+        <p>Tài khoản demo có sẵn trong <code>seed.sql</code> (bấm để điền nhanh):</p>
+        <div class="demo-buttons">
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-user="202514600" data-demo-pass="12345678">
+            202514600 (Elite • 5 Token)
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-user="202418153" data-demo-pass="87654321">
+            202418153 (Elite • 4 Token)
+          </button>
+        </div>
+      </div>
+    </form>
+
+    <form id="registerForm" class="modal-body is-hidden" novalidate>
+      <div class="form-group">
+        <label for="regStudentId">Mã số sinh viên (tối đa 10 ký tự) <span class="req">*</span></label>
+        <input type="text" id="regStudentId" maxlength="10" required placeholder="VD: 202599999" />
+      </div>
+      <div class="form-group">
+        <label for="regFullName">Họ và tên (tối đa 50 ký tự) <span class="req">*</span></label>
+        <input type="text" id="regFullName" maxlength="50" required placeholder="VD: Nguyễn Văn A" />
+      </div>
+      <div class="form-group">
+        <label for="regContact">Thông tin liên lạc (Email / Zalo / Facebook) <span class="req">*</span></label>
+        <input type="text" id="regContact" maxlength="100" required placeholder="VD: a.nv259999@sis.hust.edu.vn" />
+      </div>
+      <div class="form-group">
+        <label for="regPassword">Mật khẩu (tối thiểu 6 ký tự) <span class="req">*</span></label>
+        <input type="password" id="regPassword" minlength="6" required autocomplete="new-password" placeholder="Tối thiểu 6 ký tự" />
+      </div>
+      <div class="form-error is-hidden" id="registerError" role="alert"></div>
+      <button type="submit" class="btn btn-primary btn-block" id="registerSubmitBtn">
+        Tạo tài khoản &amp; nhận 3 Token
+      </button>
+    </form>
+  </dialog>
+
+  <!-- MODAL 2: ĐÁNH GIÁ MÙ KÉP (DOUBLE-BLIND REVIEW) -->
+  <dialog class="modal" id="reviewModal" aria-labelledby="reviewModalTitle">
+    <div class="modal-header">
+      <h2 id="reviewModalTitle">Đánh giá mù kép (Double-Blind Review)</h2>
+      <button type="button" class="btn btn-icon" data-close-modal="reviewModal" aria-label="Đóng">✕</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="review-context" id="reviewContext"></div>
+
+      <form id="reviewForm" novalidate>
+        <input type="hidden" id="reviewContractId" />
+        <div class="form-group">
+          <label>Chọn mức đánh giá cho đối tác (1 – 5 sao)</label>
+          <div class="star-picker" role="radiogroup" aria-label="Chọn số sao">
+            <input type="radio" id="star5" name="rating" value="5" checked />
+            <label for="star5" title="5 sao - Xuất sắc">★</label>
+            <input type="radio" id="star4" name="rating" value="4" />
+            <label for="star4" title="4 sao - Tốt">★</label>
+            <input type="radio" id="star3" name="rating" value="3" />
+            <label for="star3" title="3 sao - Bình thường">★</label>
+            <input type="radio" id="star2" name="rating" value="2" />
+            <label for="star2" title="2 sao - Chưa tốt">★</label>
+            <input type="radio" id="star1" name="rating" value="1" />
+            <label for="star1" title="1 sao - Kém">★</label>
+          </div>
+          <p class="rating-preview" id="ratingPreviewText"></p>
+        </div>
+
+        <p class="field-hint">
+          🔒 <strong>Cơ chế mù kép:</strong> Điểm đánh giá của bạn sẽ được ẩn hoàn toàn cho đến khi
+          đối tác cũng nộp đánh giá (hoặc hết hạn 48 giờ).
+        </p>
+
+        <div class="form-error is-hidden" id="reviewError" role="alert"></div>
+
+        <div class="modal-footer-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="reviewModal">Để sau</button>
+          <button type="submit" class="btn btn-primary" id="submitReviewBtn">Gửi đánh giá</button>
+        </div>
+      </form>
+
+      <div id="reviewResultBox" class="review-result is-hidden"></div>
+    </div>
+  </dialog>
+
+  <!-- TOAST CONTAINER -->
+  <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
